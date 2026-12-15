@@ -6,3 +6,10 @@ database.db
 rclone.conf
 server.log
 .venv/
+
+# Never commit credentials, databases or backups of them
+database.db*
+rclone.conf*
+*.bak
+_db_incident_*/
+_removed_splitter_backup/
