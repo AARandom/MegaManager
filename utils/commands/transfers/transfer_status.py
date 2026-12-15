@@ -2,9 +2,9 @@ import json
 import time
 import re
 from database import get_db
-from models import File
+from models import File, MegaAccount, UploadJob
 from utils.config import state, get_transfer_logs, clear_transfer_logs
-from utils.commands.transfers.transfer_upload import ensure_upload_worker
+from utils.commands.transfers.transfer_upload import ensure_upload_worker, _paused_map
 
 def _parse_size_bytes(val_str, unit_str):
     try:
@@ -31,6 +31,30 @@ def _parse_speed_string(speed_str):
         return 0.0
     return _parse_size_bytes(m.group(1), m.group(2))
 
+def _fmt_bytes(size):
+    try:
+        s = float(size or 0)
+        for u in ['B', 'KB', 'MB', 'GB', 'TB', 'PB']:
+            if s < 1024.0 or u == 'PB':
+                return f"{s:.2f} {u}" if u not in ('B', 'KB') else f"{int(s)} {u}"
+            s /= 1024.0
+    except Exception:
+        return "0 B"
+
+
+def _speed_fields(bps):
+    mb_s = bps / (1024 * 1024)
+    mbps = (bps * 8) / 1_000_000
+    return {
+        "speed_bps": bps,
+        "speed_mb_s": round(mb_s, 2),
+        "speed_mbps": round(mbps, 1),
+        "formatted_speed": f"{mb_s:.2f} MB/s",
+        "formatted_mbps": f"({mbps:.1f} Mbps)",
+        "speed_display": f"{mb_s:.2f} MB/s ({mbps:.1f} Mbps)" if bps > 1000 else "0.00 MB/s (0.0 Mbps)",
+    }
+
+
 def run(args=None):
     if args == "clear_logs":
         clear_transfer_logs()
@@ -39,34 +63,36 @@ def run(args=None):
     try:
         with get_db() as session:
             from sqlalchemy import or_
-            uploads = session.query(File).filter(
+            files = session.query(File).filter(
                 or_(
-                    File.upload_status.in_(["In Progress", "Queued", "Stopped"]),
+                    File.upload_status.in_(["In Progress", "Queued", "Stopped", "Partial"]),
                     File.upload_status.like("Failed%")
                 )
             ).all()
+            files = sorted(files, key=lambda x: x.id)
 
+            jobs_by_file = {}
+            ids = [f.id for f in files]
+            for i in range(0, len(ids), 500):
+                for j in session.query(UploadJob).filter(UploadJob.file_id.in_(ids[i:i + 500])).order_by(UploadJob.id).all():
+                    jobs_by_file.setdefault(j.file_id, []).append(j)
+
+            # A folder spanning accounts has jobs on several accounts: show each job's own account.
+            job_accounts = {}
+            acc_ids = {j.account_id for js in jobs_by_file.values() for j in js if j.account_id}
+            if acc_ids:
+                job_accounts = {a.id: a.email for a in session.query(MegaAccount).filter(MegaAccount.id.in_(acc_ids)).all()}
             ongoing_uploads = []
             has_pending_or_active = False
-            has_in_progress = False
-            queued_total_bytes = 0
-            total_speed_bps = 0.0
-
-            # Sort by ID to process queue in order
-            uploads = sorted(uploads, key=lambda x: x.id)
+            lane_stats = {
+                lane: {"active": 0, "queued": 0, "speed_bps": 0.0, "queued_bytes": 0, "paused": bool(_paused_map().get(lane))}
+                for lane in ("rclone", "megacmd")
+            }
             account_future_usage = {}
 
-            for upload in uploads:
+            for upload in files:
                 if upload.upload_status in ("In Progress", "Queued"):
                     has_pending_or_active = True
-                if upload.upload_status == "In Progress":
-                    has_in_progress = True
-                    total_speed_bps += _parse_speed_string(upload.upload_speed)
-                if upload.upload_status in ("Queued", "Pending"):
-                    try:
-                        queued_total_bytes += int(upload.l_folder_size or 0)
-                    except (ValueError, TypeError):
-                        pass
 
                 acc_email = "Unknown"
                 post_upload_pct = 0.0
@@ -94,47 +120,61 @@ def run(args=None):
                     if tot > 0:
                         post_upload_pct = min(100.0, (us / tot) * 100.0)
 
-                ongoing_uploads.append({
-                    "file_id": upload.id,
-                    "file_name": upload.l_folder_name,
-                    "folder_size": upload.l_folder_size,
-                    "progress": upload.upload_progress,
-                    "upload_status": upload.upload_status,
-                    "speed": upload.upload_speed,
-                    "eta": upload.upload_eta,
-                    "account_email": acc_email,
-                    "post_upload_pct": round(post_upload_pct, 1)
-                })
+                # A folder not yet split into jobs counts as an rclone-lane item.
+                rows = jobs_by_file.get(upload.id) or [None]
+                for j in rows:
+                    if j is None:
+                        lane, status, progress, speed, eta, job_id = "rclone", upload.upload_status, upload.upload_progress, upload.upload_speed, upload.upload_eta, None
+                        size = upload.l_folder_size
+                    else:
+                        lane, status, progress, speed, eta, job_id = j.lane, j.status, j.progress, j.speed, j.eta, j.id
+                        size = j.bytes_total
+                    if not (status in ("In Progress", "Queued", "Stopped") or str(status).startswith("Failed")):
+                        continue    # finished lanes are not listed
+                    if status == "In Progress":
+                        lane_stats[lane]["active"] += 1
+                        lane_stats[lane]["speed_bps"] += _parse_speed_string(speed)
+                    elif status == "Queued":
+                        lane_stats[lane]["queued"] += 1
+                        try:
+                            lane_stats[lane]["queued_bytes"] += int(size or 0)
+                        except (ValueError, TypeError):
+                            pass
+
+                    ongoing_uploads.append({
+                        "file_id": upload.id,
+                        "job_id": job_id,
+                        "lane": lane,
+                        "file_name": (f"{upload.l_folder_name} - marker file" if getattr(j, "kind", None) == "marker"
+                                      else upload.l_folder_name),
+                        "folder_size": size,
+                        "progress": progress,
+                        "upload_status": status,
+                        "speed": speed,
+                        "eta": eta,
+                        "account_email": job_accounts.get(j.account_id, acc_email) if (j is not None and j.account_id) else acc_email,
+                        "post_upload_pct": 0 if (j is not None and j.account_id) else round(post_upload_pct, 1)
+                    })
 
             if has_pending_or_active:
                 ensure_upload_worker()
 
-            speed_bps = total_speed_bps
-            speed_mb_s = speed_bps / (1024 * 1024)
-            speed_mbps = (speed_bps * 8) / 1_000_000
-
-            def _fmt_bytes(size):
-                try:
-                    s = float(size or 0)
-                    for u in ['B', 'KB', 'MB', 'GB', 'TB', 'PB']:
-                        if s < 1024.0 or u == 'PB':
-                            return f"{s:.2f} {u}" if u not in ('B', 'KB') else f"{int(s)} {u}"
-                        s /= 1024.0
-                except Exception:
-                    return "0 B"
+            total_bps = sum(v["speed_bps"] for v in lane_stats.values())
+            queued_total_bytes = sum(v["queued_bytes"] for v in lane_stats.values())
+            for v in lane_stats.values():
+                v["queued_total_size"] = _fmt_bytes(v["queued_bytes"])
+                v.update(_speed_fields(v["speed_bps"]))
 
             return {
                 "status": 200,
                 "uploads": ongoing_uploads,
+                "lanes": lane_stats,
                 "is_calculating": bool(state.get("batch_calculating", False)),
+                "uploads_paused": bool(state.get("uploads_paused", False)),
+                "lanes_paused": dict(_paused_map()),
                 "calculating_message": state.get("batch_status", "Calculating file distribution and free quota..."),
                 "logs": get_transfer_logs(80),
-                "speed_bps": speed_bps,
-                "speed_mb_s": round(speed_mb_s, 2),
-                "speed_mbps": round(speed_mbps, 1),
-                "formatted_speed": f"{speed_mb_s:.2f} MB/s",
-                "formatted_mbps": f"({speed_mbps:.1f} Mbps)",
-                "speed_display": f"{speed_mb_s:.2f} MB/s ({speed_mbps:.1f} Mbps)" if speed_bps > 1000 else "0.00 MB/s (0.0 Mbps)",
+                **_speed_fields(total_bps),
                 "queued_total_bytes": queued_total_bytes,
                 "queued_total_size": _fmt_bytes(queued_total_bytes)
             }

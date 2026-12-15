@@ -36,6 +36,7 @@ state = {
     "authenticated": False,
     "booting": True,
     "uploads_active": False,
+    "uploads_paused": False,
     "batch_calculating": False,
     "batch_status": "",
     "login_attempts": 0,

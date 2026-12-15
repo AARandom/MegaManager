@@ -1,6 +1,47 @@
 let lastRenderedLogsCount = 0;
 
+// Uploads run in two independent lanes: rclone (small files) and MEGAcmd (large files).
+const LANE_IDS = ["rclone", "megacmd"];
+const LANE_LABEL = { rclone: "rclone", megacmd: "MEGAcmd" };
+window.lanesPaused = { rclone: false, megacmd: false };
+
+function escHtml(v) {
+  return String(v == null ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// A folder with split files has several jobs in one lane (one per part), so cards are keyed by job.
+function itemKey(prefix, item) {
+  return `${prefix}:${item.job_id != null ? "j" + item.job_id : "f" + item.file_id}`;
+}
+
+function setRefreshNote(show) {
+  let el = document.getElementById("uploads-refresh-note");
+  if (!el) {
+    const anchor = document.getElementById("lane-pane-rclone");
+    if (!anchor) return;
+    el = document.createElement("div");
+    el.id = "uploads-refresh-note";
+    el.className = "small text-warning mb-2 d-none";
+    el.textContent = "Could not refresh; showing the last known state.";
+    anchor.before(el);
+  }
+  el.classList.toggle("d-none", !show);
+}
+
+function showLane(lane) {
+  LANE_IDS.forEach((l) => {
+    document.getElementById("lane-pane-" + l)?.classList.toggle("d-none", l !== lane);
+    document.getElementById("lane-tab-" + l)?.classList.toggle("active", l === lane);
+  });
+  try { localStorage.setItem("mm-upload-lane", lane); } catch (e) {}
+}
+
+let _uploadsFetchInFlight = false;
 function fetchOngoingUploads() {
+  if (_uploadsFetchInFlight) return;
+  _uploadsFetchInFlight = true;
   fetch("/run-command", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -8,17 +49,34 @@ function fetchOngoingUploads() {
   })
     .then((res) => res.json())
     .then((data) => {
+      setRefreshNote(data.status !== 200);
       if (data.status === 200) {
+        updatePauseUi(data.lanes_paused || {});
         updateSpeedHeader(data);
         if (Array.isArray(data.uploads)) {
-          displayOngoingUploads(data.uploads, data.is_calculating, data.calculating_message, data.queued_total_size);
+          LANE_IDS.forEach((lane) => {
+            const laneStats = (data.lanes && data.lanes[lane]) || {};
+            displayOngoingUploads(
+              lane,
+              data.uploads.filter((u) => (u.lane || "rclone") === lane),
+              data.is_calculating,
+              data.calculating_message,
+              laneStats.queued_total_size
+            );
+          });
         }
         if (Array.isArray(data.logs)) {
           renderTransferLogs(data.logs);
         }
       }
     })
-    .catch((err) => console.error("Error fetching uploads:", err));
+    .catch((err) => {
+      console.error("Error fetching uploads:", err);
+      setRefreshNote(true);
+    })
+    .finally(() => {
+      _uploadsFetchInFlight = false;
+    });
 }
 
 function formatBytes(bytes, decimals = 2) {
@@ -58,15 +116,18 @@ function updateSpeedHeader(data) {
   }
 }
 
-function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queuedTotalSize) {
-  const uploadsList = document.getElementById("uploads-list");
-  const pendingList = document.getElementById("pending-list");
-  const pendingSection = document.getElementById("pending-section");
+function displayOngoingUploads(lane, uploads, isCalculating, calculatingMessage, queuedTotalSize) {
+  const uploadsList = document.getElementById("uploads-list-" + lane);
+  const pendingList = document.getElementById("pending-list-" + lane);
+  const pendingSection = document.getElementById("pending-section-" + lane);
   const calculatingBanner = document.getElementById("calculating-banner");
   const calculatingMsgEl = document.getElementById("calculating-message");
-  const activeCountEl = document.getElementById("active-transfers-count");
-  const pendingCountEl = document.getElementById("pending-queue-count");
-  const pendingSizeEl = document.getElementById("pending-queue-size");
+  const activeCountEl = document.getElementById("active-transfers-count-" + lane);
+  const pendingCountEl = document.getElementById("pending-queue-count-" + lane);
+  const pendingSizeEl = document.getElementById("pending-queue-size-" + lane);
+  const badgeEl = document.getElementById("lane-badge-" + lane);
+  if (!uploadsList) return;
+  if (badgeEl) badgeEl.textContent = (uploads || []).length;
 
   if (isCalculating) {
     if (calculatingBanner) {
@@ -82,7 +143,7 @@ function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queue
   }
 
   if (!uploads || uploads.length === 0) {
-    if (isCalculating) {
+    if (isCalculating && lane === "rclone") {
       uploadsList.innerHTML = `
  <div class="col-12 empty-state">
  <div class="card p-5 border-dashed border-info border-opacity-25" style="background: rgba(56, 189, 248, 0.03);">
@@ -98,7 +159,7 @@ function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queue
  <div class="card p-5 border-dashed">
  <i class="fas fa-satellite-dish opacity-25 mb-3 fs-1"></i>
  <h4 class="fw-bold">All Quiet on the Cloud</h4>
- <p class="text-muted">Active transfers and recent failures will appear here.</p>
+ <p class="text-muted">${lane === "megacmd" ? "Files above the size cutoff, and any failures, will appear here." : "Active transfers and recent failures will appear here."}</p>
  </div>
  </div>
  `;
@@ -117,7 +178,7 @@ function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queue
   const trulyActive = ongoing.filter((u) => u.upload_status === "In Progress");
 
   if (activeCountEl) {
-    activeCountEl.textContent = `${trulyActive.length} active`;
+    activeCountEl.textContent = `${trulyActive.length} ${window.lanesPaused[lane] ? "paused" : "active"}`;
   }
   if (pendingCountEl) {
     pendingCountEl.textContent = `${pending.length} queued`;
@@ -132,7 +193,6 @@ function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queue
   }
 
   // 1. Render Ongoing/Failed
-  uploadsList.innerHTML = "";
   if (ongoing.length === 0) {
     uploadsList.innerHTML = `
  <div class="col-12">
@@ -143,17 +203,65 @@ function displayOngoingUploads(uploads, isCalculating, calculatingMessage, queue
  `;
   } else {
     const isSingleActive = ongoing.length === 1;
-    ongoing.forEach((u) => uploadsList.appendChild(renderUploadItem(u, false, isSingleActive)));
+    reconcileList(uploadsList, ongoing, (u) => renderUploadItem(u, false, isSingleActive), "o");
   }
 
   // 2. Render Pending Queue (Full Width)
-  pendingList.innerHTML = "";
   if (pending.length > 0) {
     pendingSection.classList.remove("d-none");
-    pending.forEach((u) => pendingList.appendChild(renderUploadItem(u, true, false)));
+    reconcileList(pendingList, pending, (u) => renderUploadItem(u, true, false), "p");
   } else {
+    pendingList.innerHTML = "";
     pendingSection.classList.add("d-none");
   }
+}
+
+// Updates an existing card in place so the progress bar animates smoothly instead of
+// being thrown away and rebuilt (which restarted its animation on every refresh).
+function patchUploadCard(el, fresh) {
+  ["status", "meta", "bar"].forEach((role) => {
+    const from = fresh.querySelector(`[data-role="${role}"]`);
+    const to = el.querySelector(`[data-role="${role}"]`);
+    if (!from || !to) return;
+    if (role === "bar") {
+      to.style.width = from.style.width;
+      to.setAttribute("aria-valuenow", from.getAttribute("aria-valuenow"));
+    } else if (to.innerHTML !== from.innerHTML) {
+      to.innerHTML = from.innerHTML;
+    }
+  });
+}
+
+// Keyed reconcile: reuse cards whose structure is unchanged, replace the rest, drop the gone.
+function reconcileList(container, items, build, prefix) {
+  const existing = new Map();
+  Array.from(container.children).forEach((el) => {
+    if (el.dataset && el.dataset.key) existing.set(el.dataset.key, el);
+    else el.remove();
+  });
+  const seen = new Set();
+  let cursor = container.firstElementChild;
+  items.forEach((item) => {
+    const key = itemKey(prefix, item);
+    seen.add(key);
+    const fresh = build(item);
+    fresh.dataset.key = key;
+    const old = existing.get(key);
+    if (old && old.dataset.struct === fresh.dataset.struct) {
+      patchUploadCard(old, fresh);
+      if (old === cursor) cursor = cursor.nextElementSibling;
+      else container.insertBefore(old, cursor);
+    } else {
+      if (old) {
+        if (old === cursor) cursor = old.nextElementSibling;
+        old.remove();
+      }
+      container.insertBefore(fresh, cursor);
+    }
+  });
+  existing.forEach((el, key) => {
+    if (!seen.has(key)) el.remove();
+  });
 }
 
 function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false) {
@@ -174,8 +282,8 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  <i class="fas fa-clock" style="font-size: 0.75rem;"></i>
  </div>
  <div class="text-truncate">
- <div class="text-white fw-bold text-truncate" style="font-size: 0.8rem;" title="${upload.file_name || "Unnamed Folder"}">
- ${upload.file_name || "Unnamed Folder"}
+ <div class="text-white fw-bold text-truncate" style="font-size: 0.8rem;" title="${escHtml(upload.file_name || "Unnamed Folder")}">
+ ${escHtml(upload.file_name || "Unnamed Folder")}
  </div>
  <div class="text-muted text-truncate" style="font-size: 0.7rem;">
  <i class="fas fa-cloud me-1 opacity-75"></i>${upload.account_email || "Unassigned"}
@@ -197,6 +305,7 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  </div>
  </div>
  `;
+    col.dataset.struct = ["p", upload.upload_status, upload.account_email, upload.post_upload_pct, upload.folder_size, upload.file_name].join("|");
     return col;
   }
 
@@ -206,21 +315,26 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
     col.classList.add("col-12", "col-md-6");
   }
 
-  const cardClass = isFailed
+  const isPaused = !!window.lanesPaused[upload.lane || "rclone"] && upload.upload_status === "In Progress";
+  const cardClass = isPaused
+    ? "border-warning border-opacity-25"
+    : isFailed
     ? "border-danger border-opacity-25"
     : isStopped
       ? "border-warning border-opacity-25"
       : isPending
         ? "border-secondary border-opacity-25"
         : "border-info border-opacity-30";
-  const statusIcon = isFailed
+  const statusIcon = isPaused
+    ? "fa-pause text-warning"
+    : isFailed
     ? "fa-exclamation-circle text-danger"
     : isStopped
       ? "fa-hand-paper text-warning"
       : isPending
         ? "fa-clock text-muted"
         : "fa-arrow-up text-info";
-  const statusText = isFailed ? upload.upload_status : isStopped ? "Stopped" : isPending ? "Queued" : `Uploading (${progressVal}%)`;
+  const statusText = isPaused ? `Paused (${progressVal}%)` : isFailed ? upload.upload_status : isStopped ? "Stopped" : isPending ? "Queued" : `Uploading (${progressVal}%)`;
 
   const sizeBadge = upload.folder_size
     ? `<span class="badge bg-dark text-warning border border-warning border-opacity-40 py-1 px-2 small fw-bold font-monospace flex-shrink-0" style="font-size: 0.75rem;">${formatBytes(upload.folder_size)}</span>`
@@ -232,7 +346,7 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  <div>
  <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
  <h6 class="fw-bold mb-0 text-white" style="word-break: break-word; overflow-wrap: anywhere; line-height: 1.35; font-size: 0.95rem;">
- <i class="fas ${statusIcon} me-2 flex-shrink-0"></i>${upload.file_name || "Unnamed Folder"}
+ <i class="fas ${statusIcon} me-2 flex-shrink-0"></i>${escHtml(upload.file_name || "Unnamed Folder")}
  </h6>
  <div class="d-flex align-items-center gap-1 flex-shrink-0">
  ${sizeBadge}
@@ -243,10 +357,10 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  </div>
 
  <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-1">
- <small class="fw-bold ${isFailed ? "text-danger" : isPending ? "text-muted" : "text-info"}" style="font-size: 0.8rem;">
+ <small data-role="status" class="fw-bold ${isFailed ? "text-danger" : isPending ? "text-muted" : "text-info"}" style="font-size: 0.8rem;">
  ${statusText}
  </small>
- <div class="text-end">
+ <div class="text-end" data-role="meta">
  ${
    !isPending && !isFailed && upload.speed
      ? `<span class="me-2 text-muted small"><i class="fas fa-gauge me-1 text-info opacity-75"></i>${upload.speed}</span>`
@@ -264,7 +378,7 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  <div class="progress mb-2" style="height: 6px !important; background-color: rgba(255,255,255,0.08);">
  <div class="progress-bar ${
    isFailed ? "bg-danger" : isPending ? "bg-secondary" : "bg-info"
- }" role="progressbar" style="width: ${isPending ? 0 : progressVal}%" aria-valuenow="${progressVal}" aria-valuemin="0" aria-valuemax="100"></div>
+ }" role="progressbar" data-role="bar" style="width: ${isPending ? 0 : progressVal}%" aria-valuenow="${progressVal}" aria-valuemin="0" aria-valuemax="100"></div>
  </div>
  </div>
 
@@ -285,12 +399,13 @@ function renderUploadItem(upload, isPendingQueue = false, isSingleActive = false
  `
      : isPending
        ? `<span class="badge text-muted border border-secondary border-opacity-25 px-2 py-1 small flex-shrink-0">Queued</span>`
-       : `<span class="badge-local flex-shrink-0" style="font-size: 0.75rem;">Uploading</span>`
+       : `<span class="badge-local flex-shrink-0" style="font-size: 0.75rem;">${LANE_LABEL[upload.lane || "rclone"]}</span>`
  }
  </div>
  </div>
  </div>
  `;
+  col.dataset.struct = [upload.upload_status, isSingleActive, isPaused, upload.account_email, upload.post_upload_pct, upload.file_name, upload.folder_size].join("|");
   return col;
 }
 
@@ -462,8 +577,60 @@ function retryUpload(fileId) {
     });
 }
 
-function stopAllUploads() {
-  const btn = document.getElementById("stopAllUploadsBtn");
+function updatePauseUi(map) {
+  window.lanesPaused = Object.assign({ rclone: false, megacmd: false }, map || {});
+  window.uploadsPaused = LANE_IDS.some((l) => window.lanesPaused[l]);
+  LANE_IDS.forEach((lane) => {
+    const paused = !!window.lanesPaused[lane];
+    const btn = document.getElementById("pauseUploadsBtn-" + lane);
+    const banner = document.getElementById("paused-banner-" + lane);
+    if (btn && !btn.dataset.busy) {
+      btn.className = paused ? "btn btn-sm btn-warning py-1 px-2" : "btn btn-sm btn-outline-warning py-1 px-2";
+      btn.innerHTML = paused ? '<i class="fas fa-play me-1"></i> Resume' : '<i class="fas fa-pause me-1"></i> Pause';
+    }
+    if (banner) banner.classList.toggle("d-none", !paused);
+  });
+}
+
+function togglePauseUploads(lane) {
+  const btn = document.getElementById("pauseUploadsBtn-" + lane);
+  const action = window.lanesPaused[lane] ? "resume" : "pause";
+  if (btn) {
+    btn.dataset.busy = "1";
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> ' + (action === "pause" ? "Pausing..." : "Resuming...");
+  }
+  fetch("/run-command", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `command=transfer_pause:${action}:${lane}`,
+  })
+    .then((res) => res.json())
+    .then((data) => {
+      if (data.status === 200) {
+        showToast("" + data.message, "bg-success");
+        if (btn) delete btn.dataset.busy;
+        updatePauseUi(data.lanes || {});
+        fetchOngoingUploads();
+      } else {
+        showToast("" + data.message, "bg-danger");
+      }
+    })
+    .catch((err) => {
+      console.error(err);
+      showToast("Failed to send pause command", "bg-danger");
+    })
+    .finally(() => {
+      if (btn) {
+        delete btn.dataset.busy;
+        btn.disabled = false;
+        updatePauseUi(window.lanesPaused);
+      }
+    });
+}
+
+function stopAllUploads(lane) {
+  const btn = document.getElementById("stopAllUploadsBtn-" + lane);
   if (btn) {
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Stopping...';
@@ -471,7 +638,7 @@ function stopAllUploads() {
   fetch("/run-command", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: " command=transfer_stop_all",
+    body: `command=transfer_stop_all:${lane}`,
   })
     .then((res) => res.json())
     .then((data) => {
@@ -497,11 +664,12 @@ function stopAllUploads() {
 }
 
 function clearStoppedUploads() {
-  const btn = document.getElementById("clearStoppedBtn");
-  if (!btn) return;
-
-  btn.disabled = true;
-  btn.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i> Clearing...`;
+  const btns = Array.from(document.querySelectorAll(".clear-stopped-btn"));
+  if (!btns.length) return;
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i> Clearing...`;
+  });
 
   fetch("/run-command", {
     method: "POST",
@@ -523,13 +691,98 @@ function clearStoppedUploads() {
     })
     .finally(() => {
       setTimeout(() => {
-        btn.disabled = false;
-        btn.innerHTML = `<i class="fas fa-eraser me-1"></i> Clear Stopped`;
+        btns.forEach((b) => {
+          b.disabled = false;
+          b.innerHTML = `<i class="fas fa-eraser me-1"></i> Clear Stopped`;
+        });
       }, 1000);
     });
 }
 
+const STREAM_PRESETS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+const CUTOFF_PRESETS = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50];
+const uploadTuning = { max_concurrent_uploads: 5, rclone_transfers: 16, megacmd_min_size_gb: 1, megacmd_upload_connections: 12 };
+const _tuningPending = {};
+let _tuningTimer = null;
+
+function renderUploadTuning() {
+  const a = document.getElementById("maxConcurrentDisplay");
+  const b = document.getElementById("streamsDisplay");
+  if (a) a.textContent = uploadTuning.max_concurrent_uploads;
+  if (b) b.textContent = uploadTuning.rclone_transfers;
+  const c = document.getElementById("megacmdCutoffDisplay");
+  if (c) c.textContent = uploadTuning.megacmd_min_size_gb;
+  const k = document.getElementById("megacmdConnDisplay");
+  if (k) k.textContent = uploadTuning.megacmd_upload_connections;
+}
+
+function loadUploadTuning() {
+  fetch("/api/settings")
+    .then((res) => res.json())
+    .then((s) => {
+      const n = (v, d) => (Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : d);
+      uploadTuning.max_concurrent_uploads = n(s.max_concurrent_uploads, 5);
+      uploadTuning.rclone_transfers = n(s.rclone_transfers, 16);
+      const g = parseFloat(s.megacmd_min_size_gb);
+      uploadTuning.megacmd_min_size_gb = Number.isFinite(g) && g > 0 ? g : 1;
+      const k = parseInt(s.megacmd_upload_connections, 10);
+      uploadTuning.megacmd_upload_connections = Number.isFinite(k) ? k : 12;
+      renderUploadTuning();
+    })
+    .catch(() => {});
+}
+
+function adjustUploadSetting(key, dir) {
+  const cur = uploadTuning[key];
+  let next = cur;
+  if (key === "max_concurrent_uploads") {
+    next = Math.max(1, Math.min(20, cur + dir));
+  } else if (key === "megacmd_upload_connections") {
+    next = Math.max(0, Math.min(16, cur + dir));
+  } else if (key === "megacmd_min_size_gb") {
+    const found = dir > 0 ? CUTOFF_PRESETS.find((v) => v > cur) : [...CUTOFF_PRESETS].reverse().find((v) => v < cur);
+    if (found !== undefined) next = found;
+  } else {
+    const found = dir > 0 ? STREAM_PRESETS.find((v) => v > cur) : [...STREAM_PRESETS].reverse().find((v) => v < cur);
+    if (found !== undefined) next = found;
+  }
+  if (next === cur) return;
+  uploadTuning[key] = next;
+  _tuningPending[key] = next;
+  renderUploadTuning();
+  clearTimeout(_tuningTimer);
+  _tuningTimer = setTimeout(() => {
+    const args = Object.assign({}, _tuningPending);
+    Object.keys(_tuningPending).forEach((k) => delete _tuningPending[k]);
+    fetch("/run-command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "system_settings", args }),
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.status === 200 && /Ignored/.test(data.message || "")) {
+          showToast("" + data.message, "bg-warning");
+          loadUploadTuning();
+        } else if (data.status === 200) {
+          showToast("Saved" + (args.max_concurrent_uploads ? ` - ${args.max_concurrent_uploads} upload(s) at once` : "") + (args.rclone_transfers ? ` - ${args.rclone_transfers} streams each (next uploads)` : "") + (args.megacmd_upload_connections !== undefined ? ` - ${args.megacmd_upload_connections} MEGAcmd connection(s) per file (next file)` : "") + (args.megacmd_min_size_gb ? ` - MEGAcmd above ${args.megacmd_min_size_gb} GiB (next queued folders)` : ""), "bg-success");
+          fetchOngoingUploads();
+        } else {
+          showToast("" + (data.message || "Could not save"), "bg-danger");
+        }
+      })
+      .catch(() => showToast("Could not save upload settings", "bg-danger"));
+  }, 500);
+}
+
 document.addEventListener("DOMContentLoaded", function () {
+  try {
+    const saved = localStorage.getItem("mm-upload-lane");
+    if (saved && LANE_IDS.includes(saved)) showLane(saved);
+  } catch (e) {}
   fetchOngoingUploads();
-  setInterval(fetchOngoingUploads, 10000);
+  loadUploadTuning();
+  setInterval(() => {
+    if (!document.hidden) fetchOngoingUploads();
+  }, 2000);
 });

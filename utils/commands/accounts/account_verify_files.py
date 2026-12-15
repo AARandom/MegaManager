@@ -6,6 +6,41 @@ from database import get_db
 from models import MegaAccount, File
 from utils.rclone_config import rclone_cmd, RCLONE_CONF_PATH, _section_name
 from utils.config import state
+from utils import jobs, folder_span
+from utils.span_marker import MARKER_GLOB
+
+def _rebuild_if_marked(db, f, account_id):
+    """If this account's copy of the folder carries a marker file, it is one part of a spanning folder:
+    rebuild the assignment from MEGA and return a message (the caller must then not purge or move it)."""
+    if folder_span.has_markers_on(account_id, f):
+        found = folder_span.discover(db, f)
+        if found:
+            return found["message"]
+    return None
+
+
+def _verify_span_folder(f, rows):
+    """Check every account of a spanning folder by size. Read-only: nothing is moved or purged."""
+    expected = {}
+    for a in rows:
+        expected[a.account_id] = expected.get(a.account_id, 0) + int(a.size)
+    remote = f"{f.m_path}/{f.m_folder_name}".replace("//", "/")
+    bad = []
+    for acc_id, want in expected.items():
+        p = subprocess.run([rclone_cmd(), "size", "--config", RCLONE_CONF_PATH,
+                            "--exclude", MARKER_GLOB, f"{_section_name(acc_id)}:{remote}", "--json"], capture_output=True, text=True)
+        got = -1
+        if p.returncode == 0:
+            try:
+                got = json.loads(p.stdout).get("bytes", -1)
+            except Exception:
+                pass
+        if got != want:
+            bad.append(f"account #{acc_id} holds {got}, expected {want}")
+    if bad:
+        return f"Spanning folder {f.m_folder_name} does not match ({'; '.join(bad)}); left untouched, use Retry failed files or Re-upload"
+    return f"Spanning folder {f.m_folder_name} matches on all {len(expected)} accounts"
+
 
 def run(args=None):
     if not args:
@@ -37,6 +72,7 @@ def run(args=None):
                     total_files += db.query(File).filter(File.m_account_id == account_id, File.upload_status == "Completed").count()
 
             state["verify_progress"]["total"] = total_files
+            jobs.progress(0, total_files, "Starting verification...")
             if total_files == 0:
                 state["verify_progress"]["message"] = "No files to verify."
                 state["verify_progress"]["done"] = True
@@ -74,6 +110,7 @@ def run(args=None):
                             total_checked += 1
                             state["verify_progress"]["current"] = total_checked
                             state["verify_progress"]["message"] = f"Checking {email}: {f.m_folder_name}"
+                            jobs.progress(total_checked, total_files, state["verify_progress"]["message"])
 
                             if not f.m_path or not f.m_folder_name:
                                 continue
@@ -94,6 +131,21 @@ def run(args=None):
                                 local_size = int(f.l_folder_size or 0)
                             except (ValueError, TypeError):
                                 local_size = 0
+                            span_rows = folder_span.get_assignments(db, f.id)
+                            if span_rows:
+                                # Spread over several accounts: this account holds only part of it, so
+                                # check each account against what it should hold and never purge.
+                                state["verify_progress"]["message"] = _verify_span_folder(f, span_rows)
+                                continue
+
+                            if remote_size != local_size or remote_size == -1:
+                                # Not a normal folder? A marker file means it is one part of a folder spread over
+                                # several accounts (e.g. its database rows were lost): rebuild it, never purge it.
+                                rebuilt = _rebuild_if_marked(db, f, account_id)
+                                if rebuilt:
+                                    state["verify_progress"]["message"] = rebuilt
+                                    continue
+
                             if remote_size != local_size or remote_size == -1:
                                 state["verify_progress"]["message"] = f"Searching for misplaced {f.m_folder_name}..."
                                 found_misplaced_path = None
@@ -211,8 +263,9 @@ def run(args=None):
         except Exception as e:
             state["verify_progress"]["message"] = f"Error: {e}"
         finally:
+            jobs.progress(message=state["verify_progress"].get("message"))
             state["verify_progress"]["done"] = True
             state["verify_running"] = False
 
-    threading.Thread(target=_verify_worker, daemon=True).start()
+    threading.Thread(target=jobs.tracked("verify", "Verifying cloud files", _verify_worker), daemon=True).start()
     return {"status": 200, "message": "Verification started in the background."}

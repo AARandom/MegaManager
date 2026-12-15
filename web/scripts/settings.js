@@ -287,6 +287,187 @@ async function testMegaCmd(isSilent = false) {
   }
 }
 
+
+// ---------------------------------------------------------------------------------
+// rclone tab: every field is described here and rendered into #rcloneSettingsBody.
+// Element ids match the setting keys, so loadSettings() fills them in automatically.
+// ---------------------------------------------------------------------------------
+const RCLONE_GROUPS = [
+  {
+    title: "Parallelism",
+    icon: "fa-layer-group",
+    color: "#818cf8",
+    blurb: "MEGA caps the speed of each individual file upload, so running many at once is the biggest lever for total speed.",
+    fields: [
+      { id: "max_concurrent_uploads", label: "Uploads at once", flag: "app setting", type: "range", min: 1, max: 20, def: 5,
+        help: "How many folders upload at the same time (one per account). Applies immediately: raising it starts queued uploads, lowering it lets running ones finish first." },
+      { id: "rclone_transfers", label: "Streams per upload", flag: "--transfers", type: "range", min: 1, max: 64, def: 16,
+        help: "Files uploaded in parallel inside each upload. Speed scaled almost linearly up to ~16 streams in testing and flattened around 32. A folder holding one huge file still uses one stream. Total streams = uploads at once × streams per upload." },
+      { id: "rclone_checkers", label: "Checkers", flag: "--checkers", type: "range", min: 1, max: 64, def: 8,
+        help: "Parallel checks of what already exists on MEGA. Only matters when resuming big folders." },
+    ],
+  },
+  {
+    title: "Network",
+    icon: "fa-network-wired",
+    color: "#22d3ee",
+    blurb: "Connection behaviour and rate limits.",
+    fields: [
+      { id: "rclone_use_https", label: "Use HTTPS for transfers", flag: "--mega-use-https", type: "select", def: "false",
+        options: [["false", "Off (default)"], ["true", "On"]],
+        help: "MEGA transfers use plain HTTP by default and some ISPs throttle that. It made no difference in our tests, so leave it off unless you suspect throttling; it costs a little CPU." },
+      { id: "rclone_tpslimit", label: "API requests per second limit", flag: "--tpslimit", type: "number", min: 0, step: 0.5, def: 0, placeholder: "0 = unlimited",
+        help: "Caps MEGA API calls per second. Leave at 0 unless you see rate-limit or 'too many requests' errors with many streams; then try 5 to 10." },
+      { id: "rclone_bwlimit", label: "Bandwidth limit (per upload)", flag: "--bwlimit", type: "text", def: "", placeholder: "blank = unlimited, e.g. 5M",
+        help: "Limits each running upload (so each account), not the whole app. 5M means 5 MiB/s." },
+      { id: "rclone_timeout", label: "Idle timeout", flag: "--timeout", type: "text", def: "5m", placeholder: "5m",
+        help: "A connection that moves no data for this long is dropped and retried. Raise it if large files fail with timeouts." },
+      { id: "rclone_contimeout", label: "Connect timeout", flag: "--contimeout", type: "text", def: "1m", placeholder: "1m",
+        help: "How long to wait when opening a connection to MEGA." },
+    ],
+  },
+  {
+    title: "Large files (MEGAcmd)",
+    icon: "fa-file-zipper",
+    color: "#f472b6",
+    blurb: "rclone moves a single file at about 1 MiB/s. Files above the size below are uploaded with MEGAcmd instead.",
+    fields: [
+      { id: "megacmd_upload_enabled", label: "Use MEGAcmd for large files", flag: "app setting", type: "select", def: "true",
+        options: [["true", "On"], ["false", "Off (rclone for everything)"]],
+        help: "MEGAcmd uploads one file at a time and holds the app's single MEGAcmd login while it runs, so refreshing accounts, verifying and link tools wait until a large file finishes. Pause and Stop All both work on them. If MEGAcmd can't log in, rclone is used instead." },
+      { id: "megacmd_upload_connections", label: "Connections per file", flag: "speedlimit --upload-connections", type: "range", min: 0, max: 16, def: 12,
+        help: "How many connections MEGAcmd may use for one file. Applied after every MEGAcmd login (MEGAcmd forgets it on logout). 0 leaves MEGAcmd's own value. MEGAcmd may refuse high values; the Logs tab shows what it accepted." },
+      { id: "megacmd_min_size_gb", label: "Use MEGAcmd above (GiB)", flag: "app setting", type: "number", min: 0.1, step: 0.1, def: 1, placeholder: "1",
+        help: "Files bigger than this go through MEGAcmd; smaller files and everything else in the same folder use rclone with the streams above." },
+    ],
+  },
+  {
+    title: "Memory and ordering",
+    icon: "fa-memory",
+    color: "#34d399",
+    blurb: "",
+    fields: [
+      { id: "rclone_buffer_size", label: "Buffer per stream", flag: "--buffer-size", type: "text", def: "16M", placeholder: "16M",
+        help: "In-memory read buffer for each stream (e.g. 16M, 32M, 64M). Total memory is roughly streams × buffer. MEGA is limited per connection, so raising this rarely helps." },
+      { id: "rclone_order_by", label: "Upload order", flag: "--order-by", type: "select", def: "size,desc",
+        options: [["size,desc", "Largest files first (recommended)"], ["size,asc", "Smallest files first"], ["", "Don't reorder"]],
+        help: "Starting with the biggest files stops one huge file being left to upload alone at the end at single-stream speed." },
+    ],
+  },
+  {
+    title: "Reliability",
+    icon: "fa-shield-halved",
+    color: "#fbbf24",
+    blurb: "",
+    fields: [
+      { id: "rclone_retries", label: "Retries", flag: "--retries", type: "range", min: 1, max: 20, def: 5,
+        help: "How many times a whole upload is retried when something fails." },
+      { id: "rclone_low_level_retries", label: "Low-level retries", flag: "--low-level-retries", type: "range", min: 1, max: 50, def: 10,
+        help: "Retries for individual network errors such as connection resets." },
+      { id: "rclone_retries_sleep", label: "Wait between retries", flag: "--retries-sleep", type: "text", def: "10s", placeholder: "10s",
+        help: "Pause before a retry; a longer wait helps if MEGA is rate limiting you." },
+    ],
+  },
+  {
+    title: "Advanced",
+    icon: "fa-terminal",
+    color: "#f87171",
+    blurb: "",
+    fields: [
+      { id: "rclone_extra_flags", label: "Extra rclone flags", flag: "raw", type: "text", def: "", placeholder: "e.g. --ignore-existing",
+        help: "Added to every upload command exactly as typed. An invalid flag makes uploads fail. --config, --password-command and --rc* are not allowed." },
+    ],
+  },
+];
+
+function buildRcloneSettingsTab() {
+  const host = document.getElementById("rcloneSettingsBody");
+  if (!host) return;
+
+  const cardStyle = "background: rgba(18, 20, 29, 0.75); backdrop-filter: blur(16px); border-radius: 14px";
+  let html = `
+    <div class="card shadow-sm border border-white border-opacity-10" style="${cardStyle}">
+      <div class="card-body p-4 d-flex align-items-center justify-content-between flex-wrap gap-3">
+        <div>
+          <h5 class="fw-bold mb-1 text-white"><i class="fas fa-cloud-arrow-up me-2" style="color: #818cf8"></i> rclone upload tuning</h5>
+          <div class="text-muted small">Applies to uploads that start after you press Save. The recommended values below are what the app uses until you change them.</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="resetRcloneSettings()"><i class="fas fa-rotate-left me-1"></i> Reset to recommended</button>
+      </div>
+    </div>`;
+
+  RCLONE_GROUPS.forEach((group) => {
+    html += `
+    <div class="card shadow-sm border border-white border-opacity-10" style="${cardStyle}">
+      <div class="card-header border-bottom border-white border-opacity-10 bg-transparent py-3 px-4">
+        <h6 class="fw-bold mb-0 text-white"><i class="fas ${group.icon} me-2" style="color: ${group.color}"></i> ${group.title}</h6>
+        ${group.blurb ? `<p class="text-muted small mb-0 mt-1">${group.blurb}</p>` : ""}
+      </div>
+      <div class="card-body p-4 d-flex flex-column gap-4">`;
+    group.fields.forEach((f, i) => {
+      let control = "";
+      const common = `id="${f.id}" data-rclone-setting="1"`;
+      if (f.type === "range") {
+        control = `<div class="d-flex align-items-center gap-3">
+            <input type="range" ${common} class="form-range flex-grow-1" min="${f.min}" max="${f.max}" step="1" value="${f.def}" />
+            <span id="${f.id}_display" class="badge px-3 py-2 fw-bold font-monospace" style="min-width: 2.75rem; text-align: center; background: rgba(255,255,255,0.08); color: #fff; border: 1px solid rgba(255,255,255,0.15); font-size: 1rem;">${f.def}</span>
+          </div>`;
+      } else if (f.type === "select") {
+        control = `<select ${common} class="form-select form-select-sm" style="max-width: 320px; background-color: transparent; color: inherit;">
+            ${f.options.map(([v, l]) => `<option value="${v}" ${v === f.def ? "selected" : ""} style="color:#111">${l}</option>`).join("")}
+          </select>`;
+      } else {
+        const numAttrs = f.type === "number" ? `type="number" min="${f.min}" step="${f.step}" data-num="1"` : 'type="text"';
+        control = `<input ${numAttrs} ${common} class="form-control form-control-sm" style="max-width: 320px;" value="${f.def}" placeholder="${f.placeholder || ""}" autocomplete="off" spellcheck="false" />`;
+      }
+      html += `
+        <div class="${i > 0 ? "pt-3 border-top border-white border-opacity-10" : ""}">
+          <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
+            <label class="form-label text-muted small fw-bold mb-0" for="${f.id}">${f.label}</label>
+            <span class="badge px-2 py-1 font-monospace" style="background: rgba(255,255,255,0.06); color: #9ca3af; border: 1px solid rgba(255,255,255,0.12); font-size: 0.7rem;">${f.flag}</span>
+          </div>
+          ${control}
+          <div class="x-small text-muted mt-2"><i class="fas fa-info-circle me-1"></i> ${f.help}</div>
+        </div>`;
+    });
+    html += `</div></div>`;
+  });
+
+  html += `
+    <div class="x-small text-muted px-1">
+      <i class="fas fa-lightbulb me-1"></i> MEGA's rclone backend is slow per connection, which is why large files can use MEGAcmd instead (see Large files above).
+    </div>`;
+  host.innerHTML = html;
+
+  host.querySelectorAll('input[type="range"][data-rclone-setting]').forEach((el) => {
+    const badge = document.getElementById(el.id + "_display");
+    el.addEventListener("input", () => { if (badge) badge.textContent = el.value; });
+  });
+}
+
+function resetRcloneSettings() {
+  RCLONE_GROUPS.forEach((g) => g.fields.forEach((f) => {
+    const el = document.getElementById(f.id);
+    if (!el) return;
+    el.value = f.def;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }));
+  showToast("Reset to recommended values. Press Save to keep them.", "bg-info");
+}
+
+function collectRcloneSettings() {
+  const out = {};
+  RCLONE_GROUPS.forEach((g) => g.fields.forEach((f) => {
+    const el = document.getElementById(f.id);
+    if (!el) return;
+    if (f.type === "range") out[f.id] = parseInt(el.value, 10);
+    else if (f.type === "number") out[f.id] = parseFloat(el.value) || 0;
+    else out[f.id] = el.value;
+  }));
+  return out;
+}
+
 $(document).ready(function () {
   let repeater = $("#folder-repeater").repeater({
     initEmpty: true,
@@ -300,6 +481,7 @@ $(document).ready(function () {
     },
   });
 
+  buildRcloneSettingsTab();
   initMDBInputs();
   loadSettings(repeater);
 
@@ -307,6 +489,7 @@ $(document).ready(function () {
     "core-config": "tab-core-link",
     "monitored-folders": "tab-folders-link",
     security: "tab-security-link",
+    rclone: "tab-rclone-link",
     data: "tab-maintenance-link",
   };
   const SLUG_FROM_ID = Object.fromEntries(Object.entries(TAB_SLUGS).map(([slug, id]) => [id, slug]));
@@ -361,6 +544,7 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
     date_format_month: document.getElementById("date_format_month").value,
     date_format_year: document.getElementById("date_format_year").value,
     login_max_attempts: parseInt(document.getElementById("login_max_attempts")?.value || "5", 10),
+    ...collectRcloneSettings(),
     local_paths: Array.from(document.querySelectorAll('input[name^="folder_paths"][name$="[local_paths]"]'))
       .map((el) => el.value)
       .filter((v) => v.trim() !== ""),

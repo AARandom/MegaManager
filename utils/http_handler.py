@@ -79,6 +79,41 @@ class CustomHandler(SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps(status_payload).encode("utf-8"))
             return
 
+        if clean_path == "/api/jobs":
+            # Background tasks + live log stream for the dock shown on every page.
+            if settings.get("app_password") and not state["authenticated"]:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Not authenticated"}).encode("utf-8"))
+                return
+            try:
+                import time as _time
+                from utils import jobs
+                from utils.config import get_transfer_logs
+                from database import get_db
+                from models import File
+                with get_db() as db_session:
+                    uploads_active = db_session.query(File).filter(File.upload_status == "In Progress").count()
+                    uploads_queued = db_session.query(File).filter(File.upload_status == "Queued").count()
+                payload = {
+                    "now": _time.time(),
+                    "jobs": jobs.snapshot(),
+                    "logs": get_transfer_logs(150),
+                    "uploads": {
+                        "active": uploads_active,
+                        "queued": uploads_queued,
+                        "paused": bool(state.get("uploads_paused", False)),
+                    },
+                }
+            except Exception as e:
+                payload = {"error": str(e), "jobs": [], "logs": [], "uploads": {"active": 0, "queued": 0, "paused": False}}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            return
+
         if clean_path == "/api/version":
             try:
                 with open("version", "r") as f:

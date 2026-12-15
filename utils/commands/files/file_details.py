@@ -4,6 +4,16 @@ from database import get_db
 from models import File, MegaAccount
 from utils.config import cmd
 
+def _size_for(session, f, storage):
+    """Record the folder's cloud size. A folder spread over several accounts keeps its total: this
+    account only holds part of it (and its marker file), so its size alone would look like a mismatch."""
+    from utils import folder_span
+    if folder_span.has_assignments(session, f.id):
+        return f.m_folder_size
+    f.m_folder_size = str(storage)
+    return storage
+
+
 def run(args=None):
     """Get the size and link of a MEGA file."""
     try:
@@ -39,7 +49,7 @@ def run(args=None):
 
                 du_result = subprocess.run([cmd("mega-du"), full_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
                 storage = parse_mega_du(du_result.stdout.strip())
-                mega_file.m_folder_size = str(storage)
+                shown = _size_for(session, mega_file, storage)
                 print(f"Size: {storage}")
 
                 export_result = subprocess.run([cmd("mega-export"), full_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
@@ -55,7 +65,7 @@ def run(args=None):
                         "id": mega_file.id,
                         "m_path": mega_file.m_path,
                         "m_folder_name": mega_file.m_folder_name,
-                        "m_folder_size": str(storage),
+                        "m_folder_size": str(shown),
                         "is_cloud": True,
                         "cloud_email": account.email,
                         "m_sharing_link": link,
@@ -67,7 +77,7 @@ def run(args=None):
             stderr = e.stderr.strip() if e.stderr else ""
 
             if "not exported" in stdout.lower():
-                mega_file.m_folder_size = str(storage)
+                shown = _size_for(session, mega_file, storage)
                 mega_file.m_sharing_link = None
                 session.commit()
                 return {
@@ -77,7 +87,7 @@ def run(args=None):
                         "id": mega_file.id,
                         "m_path": mega_file.m_path,
                         "m_folder_name": mega_file.m_folder_name,
-                        "m_folder_size": str(storage),
+                        "m_folder_size": str(shown),
                         "is_cloud": True,
                         "cloud_email": account.email,
                     },

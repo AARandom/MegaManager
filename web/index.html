@@ -234,7 +234,7 @@
     </section>
 
     <!-- Universal Toast -->
-    <div class="position-fixed top-0 end-0 p-3" style="z-index: 1055">
+    <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 1055">
       <div
         id="universalToast"
         class="toast fade"
@@ -249,7 +249,7 @@
     </div>
     <!-- MDB scripts -->
     <script src="https://cdn.jsdelivr.net/npm/mdb-ui-kit@9.0.0/js/mdb.umd.min.js"></script>
-    <script src="scripts/include.js?v=0.0.5"></script>
+    <script src="scripts/include.js?v=0.0.6"></script>
     <script>
       // Load Dynamic Metrics on Home Dashboard
       document.addEventListener("DOMContentLoaded", () => {
@@ -318,37 +318,28 @@
         return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
       }
 
-      async function quickRefreshAccounts() {
-        showToast("Starting quota refresh across all accounts...", "bg-info");
-        try {
-          const idsRes = await fetch("/run-command", {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: "command=account_fetch_ids"
-          });
-          const idsData = await idsRes.json();
-          const accountIds = idsData.account_ids || [];
-
-          // One account at a time with a short delay, matching the Accounts
-          // page's own "Refresh All" - MEGAcmd only has one active session,
-          // so hammering logins back-to-back just makes them queue up anyway.
-          for (let i = 0; i < accountIds.length; i++) {
-            await fetch("/run-command", {
-              method: "POST",
-              headers: { "Content-Type": "application/x-www-form-urlencoded" },
-              body: `command=account_login:${accountIds[i]}`
-            });
-            if (i < accountIds.length - 1) {
-              await new Promise((r) => setTimeout(r, 2000));
-            }
-          }
-
-          showToast(`Refreshed ${accountIds.length} account(s)`, "bg-success");
-          loadHomeMetrics();
-        } catch (err) {
-          showToast("Failed to refresh quotas", "bg-danger");
-        }
+      function quickRefreshAccounts() {
+        // Server-side background job: progress is shown in the Background tasks dock (bottom-left)
+        // and survives a page refresh. The metrics reload automatically when it finishes.
+        fetch("/run-command", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "command=account_refresh_all"
+        })
+          .then(res => res.json())
+          .then(data => {
+            showToast(data.message || "Account refresh started", "bg-info");
+            if (window.mmDockRefresh) window.mmDockRefresh();
+          })
+          .catch(() => showToast("Failed to refresh quotas", "bg-danger"));
       }
+
+      window.addEventListener("mm-job-finished", (e) => {
+        const kind = e.detail && e.detail.kind;
+        if (["accounts_refresh", "local_index", "group_details", "missing_links", "verify", "batch_sync"].includes(kind)) {
+          loadHomeMetrics();
+        }
+      });
 
       function quickScanLocal() {
         showToast("Starting local directory indexing...", "bg-info");

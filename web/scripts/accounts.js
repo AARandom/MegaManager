@@ -574,62 +574,38 @@ function loadAccountTable() {
 }
 
 function refreshAllAccounts() {
+  // Runs as a server-side background job, so progress survives a page refresh and shows in
+  // the Background tasks dock (bottom-left). The table reloads itself when the job finishes.
   const btn = document.getElementById("refreshAllBtn");
-  const icon = document.getElementById("refreshAllIcon");
-  document.querySelectorAll('[id^="refresh-btn-"]').forEach((el) => {
-    el.disabled = true;
-  });
-
-  btn.classList.add("btn-warning");
-  if (icon) icon.classList.add("fa-spin");
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
 
   fetch("/run-command", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: `command=account_fetch_ids`,
+    body: `command=account_refresh_all`,
   })
     .then((res) => res.json())
-    .then(async (data) => {
-      const accountIds = data.account_ids || [];
-      const total = accountIds.length;
-
-      let failedCount = 0;
-
-      for (let i = 0; i < total; i++) {
-        const id = accountIds[i];
-        btn.innerHTML = `<i class="fas fa-sync-alt me-2 fa-spin" id="refreshAllIcon"></i> Refreshing account ${i + 1} / ${total}...`;
-
-        const success = await refreshAccount(id, { silent: true });
-        if (!success) failedCount++;
-
-        // Add a delay between accounts to ensure we are logging in "slowly"
-        // and giving the MegaCMD daemon time to settle down between sessions.
-        if (i < total - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-      }
-
-      btn.innerHTML = `<i class="fas fa-check me-2"></i> All accounts refreshed!`;
-      btn.classList.remove("btn-warning");
-      btn.classList.add("btn-success");
+    .then((data) => {
+      showToast(data.message || "Refresh started - see Background tasks.", data.status === 200 ? "bg-info" : "bg-danger");
+      if (window.mmDockRefresh) window.mmDockRefresh();
     })
     .catch((err) => {
       console.error("Refresh all failed:", err);
-      btn.innerHTML = `<i class="fas fa-exclamation-triangle me-2"></i> Refresh failed`;
-      btn.classList.remove("btn-warning");
-      btn.classList.add("btn-danger");
+      showToast("Could not start the account refresh", "bg-danger");
     })
     .finally(() => {
-      icon.classList.remove("fa-spin");
       setTimeout(() => {
-        btn.innerHTML = `<i class="fas fa-sync-alt me-2" id="refreshAllIcon"></i> Refresh all`;
-        btn.classList.remove("btn-success", "btn-danger");
-        btn.classList.add("btn-primary");
-        btn.disabled = false;
-      }, 4000);
+        if (btn) btn.disabled = false;
+      }, 2000);
     });
 }
+
+window.addEventListener("mm-job-finished", (e) => {
+  if (e.detail && e.detail.kind === "accounts_refresh") {
+    showToast(e.detail.message || "Accounts refreshed", e.detail.status === "error" ? "bg-danger" : "bg-success");
+    loadAccountTable();
+  }
+});
 
 let deleteTargetAccountId = null;
 

@@ -5,12 +5,13 @@ from database import get_db
 from models import File, MegaAccount
 from utils.config import cmd
 from utils.mega_session import mega_session
+from utils import jobs
 
 import threading
 
 def run(args=None):
     """Batch update MEGA file sizes and links grouped by account in a background thread."""
-    indexing_thread = threading.Thread(target=grouped_details_in_background)
+    indexing_thread = threading.Thread(target=jobs.tracked("group_details", "Updating cloud folder details", grouped_details_in_background))
     indexing_thread.start()
 
     return {
@@ -24,6 +25,8 @@ def grouped_details_in_background():
 
     with get_db() as session:
         all_files = session.query(File).filter(File.m_path != None).all()
+        jobs.progress(0, len(all_files), "Starting...")
+        _done = [0]
         files_by_account = defaultdict(list)
         for f in all_files:
             files_by_account[f.m_account_id].append(f)
@@ -47,11 +50,15 @@ def grouped_details_in_background():
                     print(f"Logged in: {account.email}")
 
                     for file in files:
+                        _done[0] += 1
+                        jobs.progress(_done[0], len(all_files), f"{account.email}: {file.m_folder_name}")
                         full_path = f"{file.m_path}/{file.m_folder_name}"
                         try:
                             du_result = subprocess.run([cmd("mega-du"), full_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
                             storage = parse_mega_du(du_result.stdout.strip())
-                            file.m_folder_size = storage
+                            from utils import folder_span
+                            if not folder_span.has_assignments(session, file.id):    # a spanning folder keeps its total
+                                file.m_folder_size = storage
 
                             export_result = subprocess.run([cmd("mega-export"), full_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
                             link = parse_mega_export(export_result.stdout.strip())

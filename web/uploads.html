@@ -69,84 +69,176 @@
       </div>
     </div>
 
-    <!-- Main Grid Layout: Active Transfers + Live Logs Stream -->
-    <div class="row g-4 mb-4">
-      <!-- Left: Ongoing Transfers -->
-      <div class="col-12 col-xl-7 col-xxl-8">
-        <div class="d-flex align-items-center justify-content-between mb-3">
-          <h5 class="fw-bold mb-0 text-white"><i class="fas fa-bolt text-info me-2"></i> Active Transfers</h5>
-          <div class="d-flex align-items-center gap-2">
-            <span id="active-transfers-count"
-              class="badge bg-dark text-info border border-info border-opacity-25 px-2 py-1">0 active</span>
-            <button id="clearStoppedBtn" class="btn btn-sm btn-outline-warning py-1 px-2"
-              onclick="clearStoppedUploads()" title="Remove stopped or failed uploads from this view">
-              <i class="fas fa-eraser me-1"></i> Clear Stopped
-            </button>
-            <button id="stopAllUploadsBtn" class="btn btn-sm btn-outline-danger py-1 px-2" onclick="stopAllUploads()"
-              title="Kill all running mega-put processes and mark transfers as failed">
-              <i class="fas fa-stop-circle me-1"></i> Stop All
-            </button>
-          </div>
-        </div>
+    <!-- Lane tabs -->
+    <ul class="nav nav-pills mb-3 gap-2" id="laneTabs">
+      <li class="nav-item">
+        <button type="button" id="lane-tab-rclone" class="nav-link active" onclick="showLane('rclone')">
+          <i class="fas fa-bolt me-1"></i> rclone <span class="small opacity-75">(small files)</span>
+          <span id="lane-badge-rclone" class="badge bg-dark text-info ms-1">0</span>
+        </button>
+      </li>
+      <li class="nav-item">
+        <button type="button" id="lane-tab-megacmd" class="nav-link" onclick="showLane('megacmd')">
+          <i class="fas fa-file-zipper me-1"></i> MEGAcmd <span class="small opacity-75">(large files)</span>
+          <span id="lane-badge-megacmd" class="badge bg-dark text-info ms-1">0</span>
+        </button>
+      </li>
+    </ul>
+    <p class="text-muted small mb-3"><i class="fas fa-lock me-1"></i> An account is used by one tab at a time. If a big file is uploading to an account, a small file for that same account waits until it finishes and MEGAcmd has logged out.</p>
 
-        <div id="uploads-list" class="row g-3"></div>
+    <!-- Lane: rclone -->
+    <div id="lane-pane-rclone" class="lane-pane">
+      <div class="card border border-white border-opacity-10 shadow-sm mb-4"
+        style="background: rgba(18, 20, 29, 0.75); backdrop-filter: blur(16px); border-radius: 12px;">
+        <div class="card-body py-2 px-3 d-flex align-items-center flex-wrap gap-4">
+          <div class="d-flex align-items-center gap-2" title="How many folders upload at the same time (one per account). Applies immediately.">
+            <span class="small text-muted fw-bold"><i class="fas fa-layer-group me-1 text-info"></i> Uploads at once</span>
+            <div class="btn-group btn-group-sm" role="group">
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('max_concurrent_uploads', -1)"><i class="fas fa-minus"></i></button>
+              <span id="maxConcurrentDisplay" class="btn btn-dark disabled px-3 font-monospace">5</span>
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('max_concurrent_uploads', 1)"><i class="fas fa-plus"></i></button>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2" title="Files uploaded in parallel inside each upload (rclone --transfers). Applies to uploads that start next.">
+            <span class="small text-muted fw-bold"><i class="fas fa-bars-staggered me-1 text-info"></i> Streams each</span>
+            <div class="btn-group btn-group-sm" role="group">
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('rclone_transfers', -1)"><i class="fas fa-minus"></i></button>
+              <span id="streamsDisplay" class="btn btn-dark disabled px-3 font-monospace">16</span>
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('rclone_transfers', 1)"><i class="fas fa-plus"></i></button>
+            </div>
+          </div>
+          <small class="text-muted ms-auto" style="font-size: 0.72rem;">More options in Settings &gt; rclone.</small>
+        </div>
       </div>
 
-      <!-- Right: Live Uploads Log Stream -->
-      <div class="col-12 col-xl-5 col-xxl-4">
-        <div class="card border border-white border-opacity-10 shadow-sm"
-          style="background: rgba(18, 20, 29, 0.75); backdrop-filter: blur(16px); border-radius: 12px; position: sticky; top: 1rem;">
-          <div
-            class="card-header bg-transparent py-2 px-3 border-bottom border-white border-opacity-10 d-flex align-items-center justify-content-between">
+      <div class="row g-4 mb-4">
+        <div class="col-12">
+          <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+            <h5 class="fw-bold mb-0 text-white"><i class="fas fa-bolt text-info me-2"></i> rclone uploads</h5>
             <div class="d-flex align-items-center gap-2">
-              <span class="badge bg-success text-dark fw-bold d-flex align-items-center gap-1 py-1 px-2 font-monospace"
-                style="font-size: 0.72rem; letter-spacing: 0.05em;">
-                <span class="spinner-grow spinner-grow-sm text-dark" style="width: 0.45rem; height: 0.45rem;"
-                  role="status"></span>
-                <span>STREAM</span>
-              </span>
-              <span class="fw-bold text-white small"><i class="fas fa-terminal text-muted me-1"></i> Live Logs</span>
-            </div>
-            <div class="d-flex align-items-center gap-2">
-              <button class="btn btn-sm btn-outline-secondary py-1 px-2" title="Clear Log Console"
-                onclick="clearUploadLogs()" style="font-size: 0.75rem;">
-                <i class="fas fa-trash-alt me-1"></i> Clear
+              <span id="active-transfers-count-rclone"
+                class="badge bg-dark text-info border border-info border-opacity-25 px-2 py-1">0 active</span>
+              <button class="btn btn-sm btn-outline-warning py-1 px-2 clear-stopped-btn"
+                onclick="clearStoppedUploads()" title="Remove stopped or failed uploads from this view">
+                <i class="fas fa-eraser me-1"></i> Clear Stopped
+              </button>
+              <button id="pauseUploadsBtn-rclone" class="btn btn-sm btn-outline-warning py-1 px-2" onclick="togglePauseUploads('rclone')"
+                title="Freeze running uploads in this tab in place and hold its queue; resume to carry on where they left off">
+                <i class="fas fa-pause me-1"></i> Pause
+              </button>
+              <button id="stopAllUploadsBtn-rclone" class="btn btn-sm btn-outline-danger py-1 px-2" onclick="stopAllUploads('rclone')"
+                title="Stop every running and queued upload in this tab">
+                <i class="fas fa-stop-circle me-1"></i> Stop All
               </button>
             </div>
           </div>
-          <div class="card-body p-2 d-flex flex-column">
-            <div id="transfer-logs-stream" class="p-2 font-monospace"
-              style="max-height: 260px; min-height: 180px; overflow-y: auto; font-size: 0.78rem; line-height: 1.45; scroll-behavior: smooth;">
-              <div class="text-muted text-center py-4 small opacity-50">
-                <i class="fas fa-terminal mb-2 fs-4 d-block"></i>
-                Waiting for stream events...
-              </div>
-            </div>
+
+          <div id="paused-banner-rclone" class="alert border-0 py-2 px-3 mb-3 d-none"
+            style="background: rgba(251, 191, 36, 0.12); border-left: 3px solid #fbbf24 !important; border-radius: 10px;">
+            <i class="fas fa-pause-circle text-warning me-2"></i>
+            <span class="small text-white">This tab is paused. Running transfers are frozen and nothing new will start here until you press Resume.</span>
+          </div>
+
+          <p class="text-muted small mb-3">Files up to the size cutoff, uploaded in parallel with rclone.</p>
+          <div id="uploads-list-rclone" class="row g-3"></div>
+        </div>
+      </div>
+
+      <div id="pending-section-rclone" class="mt-4 pt-4 border-top border-white border-opacity-10 d-none">
+        <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+          <div class="d-flex align-items-center gap-2">
+            <h5 class="fw-bold mb-0 text-warning"><i class="fas fa-list-ol me-2"></i> Pending Queue</h5>
+            <span class="text-muted small">Queued and waiting for a free account</span>
+          </div>
+          <div class="d-flex align-items-center gap-2">
+            <span id="pending-queue-size-rclone" class="badge bg-warning text-dark fw-bold px-2 py-1 font-monospace"
+              style="font-size: 0.85rem;">0 B</span>
+            <span id="pending-queue-count-rclone"
+              class="badge bg-dark text-white border border-white border-opacity-25 px-2 py-1">0 queued</span>
           </div>
         </div>
+        <div id="pending-list-rclone" class="row g-3"></div>
       </div>
     </div>
 
-    <!-- Bottom: Pending Queue (Full Width) -->
-    <div id="pending-section" class="mt-4 pt-4 border-top border-white border-opacity-10 d-none">
-      <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
-        <div class="d-flex align-items-center gap-2">
-          <h5 class="fw-bold mb-0 text-warning"><i class="fas fa-list-ol me-2"></i> Pending Queue</h5>
-          <span class="text-muted small">Queued files awaiting cloud sync</span>
-        </div>
-        <div class="d-flex align-items-center gap-2">
-          <span id="pending-queue-size" class="badge bg-warning text-dark fw-bold px-2 py-1 font-monospace"
-            style="font-size: 0.85rem;">0 B</span>
-          <span id="pending-queue-count"
-            class="badge bg-dark text-white border border-white border-opacity-25 px-2 py-1">0 queued</span>
+    <!-- Lane: megacmd -->
+    <div id="lane-pane-megacmd" class="lane-pane d-none">
+      <div class="card border border-white border-opacity-10 shadow-sm mb-4"
+        style="background: rgba(18, 20, 29, 0.75); backdrop-filter: blur(16px); border-radius: 12px;">
+        <div class="card-body py-2 px-3 d-flex align-items-center flex-wrap gap-4">
+          <div class="d-flex align-items-center gap-2" title="Connections MEGAcmd may use for one file (speedlimit --upload-connections). Applies to the next file; 0 leaves MEGAcmd's own value.">
+            <span class="small text-muted fw-bold"><i class="fas fa-diagram-project me-1 text-info"></i> Connections per file</span>
+            <div class="btn-group btn-group-sm" role="group">
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('megacmd_upload_connections', -1)"><i class="fas fa-minus"></i></button>
+              <span id="megacmdConnDisplay" class="btn btn-dark disabled px-3 font-monospace">12</span>
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('megacmd_upload_connections', 1)"><i class="fas fa-plus"></i></button>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2" title="Files bigger than this go through MEGAcmd, the rest through rclone. Applies to folders queued from now on.">
+            <span class="small text-muted fw-bold"><i class="fas fa-file-zipper me-1 text-info"></i> Use MEGAcmd above (GiB)</span>
+            <div class="btn-group btn-group-sm" role="group">
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('megacmd_min_size_gb', -1)"><i class="fas fa-minus"></i></button>
+              <span id="megacmdCutoffDisplay" class="btn btn-dark disabled px-3 font-monospace">1</span>
+              <button type="button" class="btn btn-outline-secondary px-2" onclick="adjustUploadSetting('megacmd_min_size_gb', 1)"><i class="fas fa-plus"></i></button>
+            </div>
+          </div>
+          <small class="text-muted ms-auto" style="font-size: 0.72rem;">One file at a time. It uses the app's single MEGAcmd login, so refresh, verify and link tools wait while it runs.</small>
         </div>
       </div>
-      <div id="pending-list" class="row g-3"></div>
+
+      <div class="row g-4 mb-4">
+        <div class="col-12">
+          <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+            <h5 class="fw-bold mb-0 text-white"><i class="fas fa-bolt text-info me-2"></i> MEGAcmd uploads</h5>
+            <div class="d-flex align-items-center gap-2">
+              <span id="active-transfers-count-megacmd"
+                class="badge bg-dark text-info border border-info border-opacity-25 px-2 py-1">0 active</span>
+              <button class="btn btn-sm btn-outline-warning py-1 px-2 clear-stopped-btn"
+                onclick="clearStoppedUploads()" title="Remove stopped or failed uploads from this view">
+                <i class="fas fa-eraser me-1"></i> Clear Stopped
+              </button>
+              <button id="pauseUploadsBtn-megacmd" class="btn btn-sm btn-outline-warning py-1 px-2" onclick="togglePauseUploads('megacmd')"
+                title="Freeze running uploads in this tab in place and hold its queue; resume to carry on where they left off">
+                <i class="fas fa-pause me-1"></i> Pause
+              </button>
+              <button id="stopAllUploadsBtn-megacmd" class="btn btn-sm btn-outline-danger py-1 px-2" onclick="stopAllUploads('megacmd')"
+                title="Stop every running and queued upload in this tab">
+                <i class="fas fa-stop-circle me-1"></i> Stop All
+              </button>
+            </div>
+          </div>
+
+          <div id="paused-banner-megacmd" class="alert border-0 py-2 px-3 mb-3 d-none"
+            style="background: rgba(251, 191, 36, 0.12); border-left: 3px solid #fbbf24 !important; border-radius: 10px;">
+            <i class="fas fa-pause-circle text-warning me-2"></i>
+            <span class="small text-white">This tab is paused. Running transfers are frozen and nothing new will start here until you press Resume.</span>
+          </div>
+
+          <p class="text-muted small mb-3">Files above the size cutoff, uploaded one at a time with MEGAcmd.</p>
+          <div id="uploads-list-megacmd" class="row g-3"></div>
+        </div>
+      </div>
+
+      <div id="pending-section-megacmd" class="mt-4 pt-4 border-top border-white border-opacity-10 d-none">
+        <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+          <div class="d-flex align-items-center gap-2">
+            <h5 class="fw-bold mb-0 text-warning"><i class="fas fa-list-ol me-2"></i> Pending Queue</h5>
+            <span class="text-muted small">Queued and waiting for a free account</span>
+          </div>
+          <div class="d-flex align-items-center gap-2">
+            <span id="pending-queue-size-megacmd" class="badge bg-warning text-dark fw-bold px-2 py-1 font-monospace"
+              style="font-size: 0.85rem;">0 B</span>
+            <span id="pending-queue-count-megacmd"
+              class="badge bg-dark text-white border border-white border-opacity-25 px-2 py-1">0 queued</span>
+          </div>
+        </div>
+        <div id="pending-list-megacmd" class="row g-3"></div>
+      </div>
     </div>
   </section>
 
   <!-- Universal Toast -->
-  <div class="position-fixed top-0 end-0 p-3" style="z-index: 1055">
+  <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 1055">
     <div id="universalToast" class="toast fade" role="alert" data-mdb-delay="4000" data-mdb-autohide="true">
       <div class="toast-body text-white" id="universalToastBody">
         <!-- Message will go here -->
@@ -155,8 +247,8 @@
   </div>
   <!-- MDB scripts -->
   <script src="https://cdn.jsdelivr.net/npm/mdb-ui-kit@9.0.0/js/mdb.umd.min.js"></script>
-  <script src="scripts/include.js?v=0.0.5"></script>
-  <script src="scripts/uploads.js?v=0.0.12"></script>
+  <script src="scripts/include.js?v=0.0.6"></script>
+  <script src="scripts/uploads.js?v=0.0.19"></script>
 </body>
 
 </html>

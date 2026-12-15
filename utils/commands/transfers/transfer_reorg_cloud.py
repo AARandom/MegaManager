@@ -6,6 +6,7 @@ from collections import defaultdict
 from database import get_db
 from models import File, MegaAccount
 from utils.config import cmd, settings, add_transfer_log
+from utils import jobs
 from utils.mega_session import mega_session
 from utils.commands.shared import strftime_to_regex
 
@@ -13,7 +14,7 @@ from utils.commands.shared import strftime_to_regex
 def run(args=None):
     """Move non-conforming cloud files into a wrapper folder matching their local
     release folder name, in a background thread."""
-    thread = threading.Thread(target=reorg_cloud_files_in_background)
+    thread = threading.Thread(target=jobs.tracked("reorg_cloud", "Reorganizing cloud files", reorg_cloud_files_in_background))
     thread.start()
 
     return {
@@ -112,6 +113,7 @@ def reorg_cloud_files_in_background():
         by_account = defaultdict(list)
         for f in candidates:
             by_account[f.m_account_id].append(f)
+        jobs.progress(0, len(candidates), "Starting...")
 
         for account_id, files in by_account.items():
             account = session.query(MegaAccount).filter(MegaAccount.id == account_id).first()
@@ -130,6 +132,7 @@ def reorg_cloud_files_in_background():
                     continue  # move on to the next account instead of aborting the whole batch
 
                 for f in files:
+                    jobs.progress(moved + failed, len(candidates), f"{account.email}: {f.l_folder_name}")
                     try:
                         old_full_path = f"{f.m_path}/{f.m_folder_name}"
                         new_folder = f"{f.m_path}/{f.l_folder_name}"

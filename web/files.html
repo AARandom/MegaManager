@@ -242,6 +242,7 @@
           <select id="megaAccountDropdown" class="form-select">
             <option selected disabled>Loading accounts...</option>
           </select>
+          <div id="spanPlanArea" class="d-none mt-2"></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-mdb-dismiss="modal">
@@ -249,6 +250,9 @@
           </button>
           <button type="button" class="btn btn-primary" id="startUploadBtn" onclick="confirmFileUpload()">
             Upload
+          </button>
+          <button type="button" class="btn btn-primary d-none" id="acceptPlanBtn" onclick="SpanUI.accept()">
+            Accept plan and upload
           </button>
         </div>
       </div>
@@ -292,7 +296,7 @@
   </div>
 
   <!-- Universal Toast -->
-  <div class="position-fixed top-0 end-0 p-3" style="z-index: 1055">
+  <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 1055">
     <div id="universalToast" class="toast fade" role="alert" data-mdb-delay="4000" data-mdb-autohide="true">
       <div class="toast-body text-white" id="universalToastBody">
         <!-- Message will go here -->
@@ -304,8 +308,9 @@
   <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
   <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
   <script src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap5.min.js"></script>
-  <script src="scripts/include.js?v=0.0.5"></script>
-  <script src="scripts/files.js?v=0.0.17"></script>
+  <script src="scripts/include.js?v=0.0.6"></script>
+  <script src="scripts/span_ui.js?v=0.0.3"></script>
+  <script src="scripts/files.js?v=0.0.24"></script>
 </body>
 
 </html>

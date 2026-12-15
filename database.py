@@ -39,6 +39,18 @@ def create_database():
                 conn.execute(text("ALTER TABLE files ADD COLUMN l_largest_file_size TEXT"))
                 conn.commit()
 
+    for table, cols in (
+        ('upload_jobs', [('account_id', 'INTEGER'), ('kind', 'TEXT')]),
+    ):
+        if inspector.has_table(table):
+            have = [col['name'] for col in inspector.get_columns(table)]
+            for name, ctype in cols:
+                if name not in have:
+                    print(f"INFO Migrating database: adding {table}.{name}")
+                    with engine.connect() as conn:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ctype}"))
+                        conn.commit()
+
     if inspector.has_table('mega_accounts'):
         acc_columns = [col['name'] for col in inspector.get_columns('mega_accounts')]
         with engine.connect() as conn:

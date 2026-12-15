@@ -73,6 +73,12 @@ function uploadToCloud(fileId) {
 
       dropdown.innerHTML = "<option disabled selected>Loading...</option>";
       startUploadBtn.disabled = true;
+      if (window.SpanUI) {
+        SpanUI.resetModal();
+        dropdown.classList.remove("d-none");
+        startUploadBtn.classList.remove("d-none");
+        document.querySelector('label[for="megaAccountDropdown"]')?.classList.remove("d-none");
+      }
 
       fetch("/run-command", {
         method: "POST",
@@ -81,18 +87,26 @@ function uploadToCloud(fileId) {
       })
         .then((res) => res.json())
         .then((data) => {
-          if (data.status === 200 && Array.isArray(data.accounts)) {
+          if (data.status === 200 && Array.isArray(data.accounts) && data.accounts.length > 0) {
             dropdown.innerHTML = "";
 
-            data.accounts
-              .sort((a, b) => a.available - b.available) // ascending: least free first
-              .forEach((acc) => {
-                const option = document.createElement("option");
-                option.value = acc.id;
-                option.textContent = `${acc.email} (${formatBytes(acc.available)} free)`;
-                dropdown.appendChild(option);
-              });
+            // Server order: idle accounts first, then tightest fit. An account is used by one
+            // upload at a time, so a busy one makes this upload wait its turn.
+            data.accounts.forEach((acc) => {
+              const option = document.createElement("option");
+              option.value = acc.id;
+              const busy = acc.busy ? ` - busy, ${acc.pending_count} queued/uploading` : " - idle";
+              option.textContent = `${acc.email} (${formatBytes(acc.available)} free${busy})`;
+              dropdown.appendChild(option);
+            });
+            if (data.file_has_large_files) {
+              showToast("This folder has large files: they upload with MEGAcmd, one at a time.", "bg-info");
+            }
             startUploadBtn.disabled = false;
+          } else if (data.status === 200 && window.SpanUI) {
+            // Fits no single account: show a multi-account plan to review. Nothing is queued until accepted.
+            dropdown.innerHTML = "<option disabled>No single account has room</option>";
+            SpanUI.openPlan(fileId);
           } else {
             dropdown.innerHTML = "<option disabled>No eligible accounts found</option>";
             showToast("No eligible MEGA accounts found.", "bg-warning");
@@ -506,6 +520,12 @@ function buildCloudStatusHtml(file) {
   if (status === "Stopped") {
     return `<span class="badge bg-secondary bg-opacity-25 text-muted small" title="Upload was cancelled"><i class="fas fa-pause me-1"></i> Stopped</span>`;
   }
+  if (status === "Incomplete split") {
+    return `<span class="badge-failed" title="Not every part of this split folder was found on MEGA - open the folder's account list"><i class="fas fa-puzzle-piece me-1"></i> Incomplete split</span>`;
+  }
+  if (status === "Partial") {
+    return `<span class="badge-failed" title="Some accounts finished and others failed - open the folder's account list and use Retry failed files"><i class="fas fa-adjust me-1"></i> Partial</span>`;
+  }
   if (status && status.toLowerCase().startsWith("failed")) {
     return `<span class="badge-failed" title="${status}"><i class="fas fa-exclamation-triangle me-1"></i> Failed</span>`;
   }
@@ -551,7 +571,7 @@ function buildFileRowHTML(file) {
  <div class="mb-1 text-truncate" style="max-width: 480px;" title="${file.l_path || "-"}"><i class="fas fa-folder me-2 text-info opacity-75"></i> ${displayLocalPath || "-"}</div>
  <div class="small text-muted text-truncate" style="max-width: 480px;" title="${file.m_path || "-"}"><i class="fas fa-cloud me-2 text-warning opacity-75"></i> ${file.m_path || "-"}</div>
  </td>
- <td class="fw-bold">${file.l_folder_name || file.m_folder_name || "-"}</td>
+ <td class="fw-bold">${file.l_folder_name || file.m_folder_name || "-"}${window.SpanUI ? SpanUI.buildToggleHtml(SpanUI.info[file.id]) : ""}</td>
  <td class="text-end" data-order="${file.l_folder_size || 0}">${
    formatBytes(file.l_folder_size || 0) === "0.00 B" ? "-" : formatBytes(file.l_folder_size)
  }</td>
@@ -724,10 +744,29 @@ function loadFilesTable() {
       if (statCountEl) statCountEl.textContent = totalFilesCount.toLocaleString();
       if (statSyncedEl) statSyncedEl.textContent = `${syncedCount.toLocaleString()} / ${totalFilesCount.toLocaleString()}`;
 
-      populateFileFilters();
-      applyFileFilters();
+      // Details of folders spread over several accounts come from a second call; if it fails the
+      // last known data is used.
+      const done = () => {
+        populateFileFilters();
+        applyFileFilters();
+        updateSpanRefreshNote();
+      };
+      return window.SpanUI ? SpanUI.refresh().then(done, done) : done();
     })
     .catch((err) => console.error("Failed to load files:", err));
+}
+
+function updateSpanRefreshNote() {
+  const countEl = document.getElementById("filesFilterResultCount");
+  if (!countEl) return;
+  let note = document.getElementById("spanRefreshNote");
+  if (!note) {
+    note = document.createElement("span");
+    note.id = "spanRefreshNote";
+    note.className = "small text-warning ms-2";
+    countEl.after(note);
+  }
+  note.textContent = window.SpanUI && SpanUI.stale ? "could not refresh multi-account details" : "";
 }
 
 function formatBytes(bytes) {
@@ -795,3 +834,13 @@ async function startBatchUpload() {
     }
   };
 }
+
+// Reload the table when a background task (scan, reorganise, details update ...) finishes,
+// even if it was started before this page was opened or refreshed.
+window.addEventListener("mm-job-finished", (e) => {
+  const kind = e.detail && e.detail.kind;
+  if (["local_index", "reorg_cloud", "group_details", "missing_links", "resync", "verify", "batch_sync"].includes(kind)
+      && typeof loadFilesTable === "function") {
+    loadFilesTable();
+  }
+});

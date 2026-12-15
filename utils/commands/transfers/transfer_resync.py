@@ -4,9 +4,66 @@ import subprocess
 from database import get_db
 from models import File
 from utils.rclone_config import rclone_cmd, RCLONE_CONF_PATH, _section_name
+from utils.span_marker import MARKER_GLOB
+
+
+def _resync_span(file_id, local_full, m_path, m_folder_name, plan):
+    """A folder spread over several accounts: copy each account's own files, then check every account."""
+    import tempfile
+    remote_path = f"{m_path}/{m_folder_name}".replace("//", "/")
+    by_acc = {}
+    for acc, rel, size in plan:
+        by_acc.setdefault(acc, []).append((rel, size))
+    problems = []
+    for acc, items in by_acc.items():
+        fd, listing = tempfile.mkstemp(prefix=f"span_resync_{file_id}_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            for rel, _s in items:
+                fh.write(rel + "\n")
+        try:
+            target = f"{_section_name(acc)}:{remote_path}"
+            cp = subprocess.run([rclone_cmd(), "copy", "--config", RCLONE_CONF_PATH, "--files-from-raw", listing,
+                                 local_full, target], capture_output=True, text=True)
+            if cp.returncode != 0:
+                problems.append(f"account #{acc}: {(cp.stderr or cp.stdout).strip()[-120:]}")
+                continue
+            sz = subprocess.run([rclone_cmd(), "size", "--config", RCLONE_CONF_PATH, "--exclude", MARKER_GLOB, target, "--json"],
+                                capture_output=True, text=True)
+            got = json.loads(sz.stdout).get("bytes", -1) if sz.returncode == 0 else -1
+            want = sum(s for _r, s in items)
+            if got != want:
+                problems.append(f"account #{acc} holds {got}, expected {want}")
+        finally:
+            try:
+                os.remove(listing)
+            except OSError:
+                pass
+    if problems:
+        return {"status": 500, "message": "Re-sync of the spanning folder had problems: " + "; ".join(problems)}
+    total = sum(s for _a, _r, s in plan)
+    with get_db() as session:
+        f = session.query(File).filter(File.id == file_id).first()
+        if f:
+            f.m_folder_size = str(total)
+            session.commit()
+    return {"status": 200, "message": f"Re-synced #{file_id} over {len(by_acc)} accounts - {total:,} bytes match."}
 
 
 def run(args=None):
+    """Tracked wrapper: shows up in the Background tasks list while it runs."""
+    from utils import jobs
+    with jobs.track("resync", f"Re-syncing cloud folder #{args}") as job_id:
+        jobs.progress(message="Copying changed files with rclone...")
+        result = _run_impl(args)
+        if isinstance(result, dict):
+            if result.get("status") == 200:
+                jobs.progress(message=result.get("message"))
+            else:
+                jobs.finish(job_id, False, result.get("message"))
+        return result
+
+
+def _run_impl(args=None):
     """Re-sync a mismatched cloud folder.
 
     Uses ``rclone copy`` to push any locally-changed files to the cloud
@@ -40,6 +97,22 @@ def run(args=None):
     local_full = os.path.join(l_path, l_folder_name)
     if not os.path.exists(local_full):
         return {"status": 404, "message": f"Local folder not found: {local_full}"}
+
+    from utils import folder_span
+    with get_db() as session:
+        span_rows = folder_span.get_assignments(session, file_id)
+        if not span_rows:
+            # A marker file on this account means it is one part of a spanning folder whose database
+            # rows are gone: rebuild the assignment from MEGA instead of copying the whole folder here.
+            f = session.query(File).filter(File.id == file_id).first()
+            if f and folder_span.has_markers_on(m_account_id, f):
+                found = folder_span.discover(session, f)
+                if found and not found["complete"]:
+                    return {"status": 200, "message": found["message"]}
+                span_rows = folder_span.get_assignments(session, file_id)
+        span_plan = [(a.account_id, a.rel_path, int(a.size)) for a in span_rows]
+    if span_plan:
+        return _resync_span(file_id, local_full, m_path, m_folder_name, span_plan)
 
     section = _section_name(m_account_id)
     remote_path   = f"{m_path}/{m_folder_name}".replace("//", "/")

@@ -27,6 +27,14 @@ def run(args=None):
     except (TypeError, ValueError):
         return {"status": 400, "message": "Invalid file ID"}
 
+    from utils import folder_span
+    with get_db() as session:
+        spanning = folder_span.has_assignments(session, file_id)
+    if spanning:
+        # A folder spread over several accounts: keep its plan, skip what is already uploaded.
+        from utils.commands.transfers.transfer_upload import run as run_upload
+        return run_upload(f"{file_id}:0")
+
     with get_db() as session:
         file = session.query(File).filter(File.id == file_id).first()
         if not file:
@@ -89,7 +97,10 @@ def run(args=None):
     # actually starts moving bytes.
     best_account = None
     best_available = None
+    best_busy = True
     with get_db() as session:
+        from utils.upload_planning import pending_commitments
+        committed = pending_commitments(session, exclude_ids={file_id})
         candidates = session.query(MegaAccount).filter(MegaAccount.id != (current_account_id or -1)).all()
         for acc in candidates:
             if acc.total_quota is None or acc.used_quota is None:
@@ -98,11 +109,16 @@ def run(args=None):
                 available = int(acc.total_quota) - int(acc.used_quota)
             except (ValueError, TypeError):
                 continue
+            pending = committed.get(acc.id, {"bytes": 0, "count": 0})
+            available -= pending["bytes"]     # already promised to queued / part-uploaded folders
             if available - MARGIN_BYTES < local_size:
                 continue
-            if best_available is None or available < best_available:
+            busy = pending["count"] > 0
+            # Prefer an account nothing is queued on, then the tightest fit.
+            if best_available is None or (busy, available) < (best_busy, best_available):
                 best_account = acc
                 best_available = available
+                best_busy = busy
 
     if not best_account:
         return {

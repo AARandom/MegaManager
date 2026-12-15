@@ -1,5 +1,6 @@
 import unicodedata
 import fnmatch
+from utils.span_marker import is_marker
 import os
 import json
 import threading
@@ -7,6 +8,7 @@ from utils.commands.shared import extract_root_dated_folders, match_local_to_clo
 from models import File  # unified `files` table
 from database import get_db
 from utils.config import settings
+from utils import jobs
 
 # Always-ignored system/metadata files (added on top of user-configured list).
 _SYSTEM_IGNORED = {'.DS_Store', 'Thumbs.db', 'desktop.ini', '.localized'}
@@ -23,6 +25,8 @@ def _ignored_patterns():
 def _is_ignored_file(name):
     """True when a filename matches any system default or user-configured pattern."""
     if name.startswith('._'):   # macOS resource forks
+        return True
+    if is_marker(name):         # "_READ ME - part N of M.txt" written into spanning folders on MEGA
         return True
     for pat in _ignored_patterns():
         if fnmatch.fnmatch(name, pat) or name == pat:
@@ -53,7 +57,10 @@ def run(args=None):
     if not local_paths:
         return {"status": 400, "message": "No local paths configured."}
 
-    indexing_thread = threading.Thread(target=index_folders_in_background, args=(local_paths,))
+    indexing_thread = threading.Thread(
+        target=jobs.tracked("local_index", "Scanning local folders", index_folders_in_background),
+        args=(local_paths,),
+    )
     indexing_thread.start()
 
     return {
@@ -65,6 +72,7 @@ def index_folders_in_background(local_paths):
     """Wait for threads and perform the indexing."""
     print("Starting background local folder indexing...")
     try:
+        jobs.progress(message="Scanning directories...")
         all_subfolders = collect_all_subfolders(local_paths)
         root_folders = extract_root_dated_folders(all_subfolders)
 
@@ -77,7 +85,9 @@ def index_folders_in_background(local_paths):
             updated_count = 0
             linked_count = 0
 
-            for full_path in root_folders:
+            jobs.progress(0, len(root_folders), "Indexing folders...")
+            for _idx, full_path in enumerate(root_folders, 1):
+                jobs.progress(_idx, len(root_folders), os.path.basename(full_path.rstrip("/")))
                 base_path, folder_name = os.path.split(full_path.rstrip("/"))
                 folder_name = _nfc(folder_name)
                 folder_size = calculate_folder_size(full_path)
